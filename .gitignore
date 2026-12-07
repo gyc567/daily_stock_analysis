@@ -118,3 +118,14 @@ docs/specs/
 venv
 compass-*.png
 dr-dual-track-*.png
+.alma-snapshots
+
+# Node 依赖与构建缓存（npm/pnpm/yarn 产物，不入仓）
+node_modules/
+.vite/
+
+# 本地 agent / 命令行工具状态目录
+.commandcode/
+
+# 临时备份文件
+*.bak
