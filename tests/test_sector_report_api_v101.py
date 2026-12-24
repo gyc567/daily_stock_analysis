@@ -26,20 +26,11 @@ iFinD 标准 HTTP 传输与认证在模块缝替换（响应形状取自真实�
 from __future__ import annotations
 
 import json
-import os
 import unittest
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
-try:
-    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    import sys
-    from unittest.mock import MagicMock
-
-    sys.modules["litellm"] = MagicMock()
 
 from src.schemas.sector_analysis import SectorReportPayload
 from src.search_service import SearchResult
@@ -61,7 +52,7 @@ FROZEN_NOW = datetime(2026, 11, 18, 22, 30, 0)
 
 
 def _install_api_synthetic_wire(content: str):
-    """合成 LLM wire（httpx.AsyncClient 终端；放行 TestClient 的 ASGI 请求）。
+    """合成 LLM wire（httpx.Client 终端；放行 TestClient 的 ASGI 请求）。
 
     与 test_sector_synthesis_adapter 的受控 wire 同一终端缝（LiteLLM 流
     协议全链路真实），但仅拦截非 testserver 请求（即 LiteLLM 外部出站），
@@ -81,15 +72,15 @@ def _install_api_synthetic_wire(content: str):
     wire = "".join(
         "data: " + json.dumps(c, ensure_ascii=False) + "\n\n" for c in chunks
     ) + "data: [DONE]\n\n"
-    orig_send = httpx.AsyncClient.send
+    orig_send = httpx.Client.send
 
-    async def _synthetic_send(client_self, request, *args, **kwargs):
+    def _synthetic_send(client_self, request, *args, **kwargs):
         if str(request.url).startswith("http://testserver"):
-            return await orig_send(client_self, request, *args, **kwargs)
+            return orig_send(client_self, request, *args, **kwargs)
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               content=wire.encode(), request=request)
 
-    return patch.object(httpx.AsyncClient, "send", _synthetic_send)
+    return patch.object(httpx.Client, "send", _synthetic_send)
 
 
 _SYNO_CONTENT = json.dumps(
@@ -251,8 +242,8 @@ class TestFullQualifyingReportLoop(SectorReportApiV101TestCase):
         self.assertIn("## 四、行业催化", md)
         self.assertIn(item["title"], md)
         self.assertIn(item["published_date"], md)
-        self.assertIn("## 六、证据化综合研判与风险", md)
-        self.assertIn("服务端事实摘要", md)
+        self.assertIn("## 六、行业事件如何影响公司", md)
+        self.assertIn("市场观察（事实摘要）", md)
 
         # ---- 存档一致：详情读回与下载 ----
         rid = body["report_id"]

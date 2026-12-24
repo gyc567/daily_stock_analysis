@@ -36,16 +36,6 @@ from unittest.mock import patch
 
 import pandas as pd
 
-try:
-    # LiteLLM 导入期可能拉取价格表（意外出网守卫下的已知导入副作用）：
-    # 用本地价格表开关避免离线回归被导入期请求拦截。
-    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    import sys
-    from unittest.mock import MagicMock
-
-    sys.modules["litellm"] = MagicMock()
 
 from fastapi.testclient import TestClient
 
@@ -133,6 +123,7 @@ class SectorReportApiV2TestCase(unittest.TestCase):
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "LITELLM_MODEL": "openai/synthetic-standard",
             "OPENAI_API_KEYS": "synthetic-placeholder",
+            "OPENAI_BASE_URL": "https://llm.example.com/v1",
         }
         for name, value in self._controlled_env.items():
             self._env_backup[name] = os.environ.get(name)
@@ -238,7 +229,7 @@ class SectorReportApiV2TestCase(unittest.TestCase):
           配合对 ``_post_with_retry`` 的终端隔离——真实 raw 解析代码全链路），
           传入时忽略 ``results``。
         - ``model_claims``：合成模型 JSON 的 claims（经真实 LiteLLM 流处理 →
-          真实 adapter/登记表/校验；``httpx.AsyncClient.send`` 返回合成 SSE，
+          真实 adapter/登记表/校验；``httpx.Client.send`` 返回合成 SSE，
           LiteLLM 官方流协议全链路真实）。
         """
         import json as _json
@@ -298,12 +289,12 @@ class SectorReportApiV2TestCase(unittest.TestCase):
 
         import httpx
 
-        orig_send = httpx.AsyncClient.send
+        orig_send = httpx.Client.send
 
-        async def _synthetic_send(client_self, request, *args, **kwargs):
+        def _synthetic_send(client_self, request, *args, **kwargs):
             # 只拦截模型出站：ASGI 传输（TestClient 应用请求）走真实链路
-            if isinstance(client_self._transport, httpx.ASGITransport):
-                return await orig_send(client_self, request, *args, **kwargs)
+            if request.url.host == "testserver":
+                return orig_send(client_self, request, *args, **kwargs)
             chunks = [
                 {"id": "synthetic", "object": "chat.completion.chunk", "created": 0,
                  "model": "synthetic-standard",
@@ -321,7 +312,7 @@ class SectorReportApiV2TestCase(unittest.TestCase):
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                                   content=wire.encode(), request=request)
 
-        self._model_send_patcher = patch.object(httpx.AsyncClient, "send",
+        self._model_send_patcher = patch.object(httpx.Client, "send",
                                                 _synthetic_send)
         self._model_send_patcher.start()
         self.addCleanup(self._model_send_patcher.stop)
@@ -925,7 +916,6 @@ class TestProvenanceRepairApiV2(SectorReportApiV2TestCase):
         # source-contract convergence：背景**保留终态 provenance**——
         # final_url=实际文章地址、source_domain=终态 host（url 保留原引用），
         # 生成/详情一致、Markdown 显示实际终态地址
-        import src.services.sector_analysis_service as _svc
 
         original = "https://news.example.com/original.html"
         terminal = "https://publisher.example.net/2020/11/06/final.html"
@@ -1390,7 +1380,6 @@ class TestPersistenceDeadline(SectorReportApiV2TestCase):
         """真实写入迟到超主截止：504、无记录、无残留文件。"""
         import time as _time
 
-        import src.services.sector_analysis_service as svc
 
         os.environ["SECTOR_ANALYSIS_REPORT_TIMEOUT_SECONDS"] = "2"
         Config.reset_instance()
@@ -2535,7 +2524,6 @@ class TestLivePipeTitleTableEscape(SectorReportApiV2TestCase):
 
     def _post_with_live_results(self, results: list[dict]) -> dict:
         """合成搜索终端（真实 `|` 形状标题）+ 完整 confirmed 供应商基座 → POST。"""
-        from src.services import sector_research
         self._install_research_success(results=results)
         expected = recent_completed_trading_sessions("cn", 20)
         board_hist = _daily_hist_df(expected, base=1000.0, step=1.0)
@@ -2568,7 +2556,6 @@ class TestLivePipeTitleTableEscape(SectorReportApiV2TestCase):
         return detail.json()["data"]["analysis_json"], dl.text
 
     def test_provider_and_background_pipe_titles_keep_gfm_columns(self):
-        from src.services import sector_research
         from tests.test_report_formatting import _gfm_table_rows
 
         today = datetime.now().date().isoformat()
@@ -2769,14 +2756,14 @@ class TestSynthesisPromptFidelity(SectorReportApiV2TestCase):
             cons=["600519", "000568"], board_table=boards,
             board_hist=board_hist, bench_hist=bench_hist)
         # 外层 wire 捕获（后 patch 先执行 → 先捕获再透传给合成终端响应）
-        orig_send = _httpx.AsyncClient.send
+        orig_send = _httpx.Client.send
         captured: list[bytes] = []
 
-        async def _capture_send(client_self, request, *args, **kwargs):
+        def _capture_send(client_self, request, *args, **kwargs):
             captured.append(request.content)
-            return await orig_send(client_self, request, *args, **kwargs)
+            return orig_send(client_self, request, *args, **kwargs)
 
-        wire_patcher = patch.object(_httpx.AsyncClient, "send", _capture_send)
+        wire_patcher = patch.object(_httpx.Client, "send", _capture_send)
         wire_patcher.start()
         self.addCleanup(wire_patcher.stop)
 
@@ -2807,11 +2794,12 @@ class TestSynthesisPromptFidelity(SectorReportApiV2TestCase):
         self.assertNotIn("不得出现任何数量字符", messages[0]["content"])
         self.assertNotIn("换用同义定性说法", messages[0]["content"])
         # B2 任务收敛（B1 真实验收语义 FAIL 收敛；单句存在性非逐句镜像）：
-        # identity 边界（含材料明示事实例外）、显式篇幅目标、观察关系推断禁令
+        # identity 边界（含材料明示事实例外）、篇幅上限、观察关系推断禁令
         self.assertIn("identity 只确立目标股的行业归属",
                       messages[0]["content"])
         self.assertIn("才可依材料原意陈述", messages[0]["content"])
-        self.assertIn("目标篇幅 200–300 字", messages[0]["content"])
+        self.assertNotIn("目标篇幅 200–300 字", messages[0]["content"])
+        self.assertIn("硬上限 500 字", messages[0]["content"])
         self.assertIn("不作为因果、归因或市场效率判断的证据",
                       messages[0]["content"])
         self.assertIn("市场事实已由服务端以定性观察关系提供",
@@ -2855,10 +2843,11 @@ class TestSynthesisPromptFidelity(SectorReportApiV2TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
         md = resp.json()["markdown"]
-        # server_facts 分支：新合同措辞（数值表达规则），旧「纯定性校验」措辞不再出现
-        self.assertIn("已通过结构、引用与本报告的数值表达规则", md)
+        # 新版说明分别交代事实出处、输出检查，以及读者仍需核对的解读。
+        self.assertIn("市场观察取自上表已采纳的行情和同业资料", md)
+        self.assertIn("通过了格式和引用检查", md)
+        self.assertIn("观点仍需结合表格及所引原文核对", md)
         self.assertNotIn("已通过结构/引用与纯定性校验", md)
-        self.assertIn("语义准确性不由此保证", md)
         # legacy 分支：历史描述原样保留（真实 renderer 重渲染，不改写旧口径）
         payload = resp.json()["analysis"]
         payload["sector_synthesis"]["summary_origin"] = "legacy_model_claims"
@@ -2912,14 +2901,14 @@ class TestMetricSemanticsInput(SectorReportApiV2TestCase):
             bench_hist=bench_hist)
         import httpx as _httpx
 
-        orig_send = _httpx.AsyncClient.send
+        orig_send = _httpx.Client.send
         captured: list[bytes] = []
 
-        async def _capture_send(client_self, request, *args, **kwargs):
+        def _capture_send(client_self, request, *args, **kwargs):
             captured.append(request.content)
-            return await orig_send(client_self, request, *args, **kwargs)
+            return orig_send(client_self, request, *args, **kwargs)
 
-        wire_patcher = patch.object(_httpx.AsyncClient, "send", _capture_send)
+        wire_patcher = patch.object(_httpx.Client, "send", _capture_send)
         wire_patcher.start()
         self.addCleanup(wire_patcher.stop)
         resp = self.client.post(

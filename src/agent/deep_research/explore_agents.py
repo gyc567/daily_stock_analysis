@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from src.agent.runner import run_agent_loop
 from src.agent.tools.registry import ToolRegistry
-from src.deep_research_dims.narrate import load_constitution, load_dim_prompt
+from src.deep_research_dims.narrate import RESEARCH_PROSE_GUIDANCE, load_constitution, load_dim_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,8 @@ def _run_explore(
         + prompt
         + ("\n\n" + _PILOT_SCOPE if dim_id in _PILOT_DIMS else "")
         + ("\n\n" + _INTEL_SCOPE if dim_id == "intel" else "")
-        + "\n\n最终回答必须是且仅是一个 JSON 对象（不要 Markdown 代码围栏外的任何文字）。"
+        + "\n\n" + RESEARCH_PROSE_GUIDANCE
+        + "\n最终回答必须是且仅是一个 JSON 对象（不要 Markdown 代码围栏外的任何文字）。"
     )
     if dim_id == "business":
         system += f"\n分析日期：{date.today().isoformat()}；日期未知的资料不得称为最新。"
@@ -339,7 +340,8 @@ def run_supply_chain_agent(
         "chokepoints(数组，元素：{type(取 patent/capacity/geo/tech/cert 之一), description(字符串), "
         "confidence(取 high/medium/low)})、upstream(字符串数组)、downstream(字符串数组)、"
         "bargaining_power(字符串)、us_china_chain(对象：{role, substitution_progress, sanction_risk, "
-        "dual_chain_impact}，低相关行业可省略该对象)、"
+        "dual_chain_impact}；与中美双链低相关的行业输出 null 或省略该键，"
+        "该字段只能是对象或 null，禁止写字符串说明)、"
         "verification_status(取 confirmed/partial/conflict/unverified/not_applicable 之一)。\n"
         "所有具体客户/份额/产能数字必须带来源等级标签；取不到就写 inferred 并说明依据。"
     )
