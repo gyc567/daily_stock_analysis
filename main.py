@@ -728,6 +728,7 @@ def run_full_analysis(
             max_workers=args.workers,
             query_id=query_id,
             query_source="cli",
+            scheduled_run=bool(getattr(args, "scheduled_run", False)),
             save_context_snapshot=save_context_snapshot,
             daily_market_context_enabled=should_use_daily_market_context,
             daily_market_context_allow_generate=should_use_daily_market_context,
@@ -1228,10 +1229,12 @@ def main() -> int:
     if (
         start_serve and not args.serve_only
         and (args.schedule or config.schedule_enabled)
-        and os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip()
+        and (os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip()
+             or (config.deep_research_engine == "dual_track"
+                 and os.getenv("DEEP_RESEARCH_LITELLM_CONFIG", "").strip()))
     ):
         logger.error(
-            "SCHEDULER_LITELLM_CONFIG requires separate API and Scheduler processes; "
+            "SCHEDULER_LITELLM_CONFIG or DEEP_RESEARCH_LITELLM_CONFIG requires separate API and Scheduler processes; "
             "use --serve-only and --schedule in separate processes"
         )
         return 1
@@ -1339,6 +1342,8 @@ def main() -> int:
 
         # 模式2: 定时任务模式
         if args.schedule or config.schedule_enabled:
+            # 启动入口决定任务身份，运行时配置重载不能把调度批次改成手动 CLI。
+            args.scheduled_run = True
             config = _reload_runtime_config()
             logger.info("模式: 定时任务")
             logger.info("Scheduler LLM: model=%s, source=%s", config.litellm_model, config.llm_models_source)
@@ -1547,7 +1552,11 @@ def main() -> int:
                         from src.scheduler import stop_requested
 
                         if analysis_run:
+                            from src.storage import has_persisted_history_ref
+
                             _, analyzed_history_refs = analysis_run
+                            if not stop_requested() and not has_persisted_history_ref(analyzed_history_refs):
+                                raise RuntimeError("run_full_analysis 未产出可回读的股票报告")
                             spawned = 0
                             for code, history_query_id in analyzed_history_refs:
                                 # issue #66：每次后台报告衍生前都检查停止意图；
@@ -1679,7 +1688,7 @@ def main() -> int:
                         notifier, analyzer, search_service = (
                             build_market_review_runtime(runtime_config)
                         )
-                        _run_market_review_with_shared_lock(
+                        review = _run_market_review_with_shared_lock(
                             runtime_config,
                             run_market_review,
                             notifier=notifier,
@@ -1687,7 +1696,10 @@ def main() -> int:
                             search_service=search_service,
                             send_notification=not args.no_notify,
                             merge_notification=False,
+                            trigger_source="schedule",
                         )
+                        if not review:
+                            raise RuntimeError("大盘复盘未返回可持久化报告")
                         task_repo.save(
                             task_name="market_review",
                             scheduled_at=scheduled_at,

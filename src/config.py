@@ -17,6 +17,9 @@ import logging
 import math
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 from urllib.parse import quote, unquote, urlparse
@@ -701,7 +704,7 @@ def normalize_llm_channel_model(
         # The model already has a slash, e.g. 'deepseek-ai/DeepSeek-V3'.
         # Check if the prefix is a known LiteLLM provider; if so, keep it.
         # Otherwise (e.g. HuggingFace-style IDs on SiliconFlow), prepend
-        # the resolved protocol so LiteLLM routes via the correct handler.
+        # the resolved protocol to preserve the configured provider namespace.
         raw_prefix, remainder = normalized_model.split("/", 1)
         prefix = raw_prefix.lower()
         canonical_prefix = canonicalize_llm_channel_protocol(prefix)
@@ -730,7 +733,7 @@ def normalize_llm_channel_model(
             return normalized_model
         if canonical_prefix in known_providers:
             return f"{canonical_prefix}/{remainder}"
-        # Not a real provider prefix — add one so LiteLLM routes correctly.
+        # Not a real provider prefix — add the resolved namespace.
         if resolved_protocol:
             return f"{resolved_protocol}/{normalized_model}"
         return normalized_model
@@ -778,7 +781,7 @@ def resolve_litellm_thinking_enabled(
     model_list: Optional[List[Dict[str, Any]]] = None,
     request_overrides: Optional[Dict[str, Any]] = None,
 ) -> Optional[bool]:
-    """Resolve whether the outgoing LiteLLM request explicitly enables thinking."""
+    """Resolve whether the outgoing model request explicitly enables thinking."""
     return llm_generation_params.resolve_litellm_thinking_enabled(
         model,
         model_list=model_list,
@@ -802,9 +805,7 @@ def get_fixed_litellm_temperature(
 def get_first_chunk_timeout() -> float:
     """Return the first-chunk timeout in seconds for streamed LLM calls.
 
-    P0-2 fix: when a stream fails to deliver its first chunk within this
-    window we treat the response as a "fake SSE" and fall back to a
-    non-stream retry (which guarantees usage capture).
+    Response headers and the first chunk share this window.
     """
     try:
         config = get_config()
@@ -824,19 +825,6 @@ def get_idle_chunk_timeout() -> float:
         return float(config.llm_stream_idle_chunk_timeout)
     except Exception:
         return 30.0
-
-
-def get_min_response_chars() -> int:
-    """Return the minimum plausible response size for a streamed LLM call.
-
-    P0-2 fix: responses shorter than this are treated as a "fake success"
-    and trigger a non-stream retry.
-    """
-    try:
-        config = get_config()
-        return int(config.llm_stream_min_response_chars)
-    except Exception:
-        return 200
 
 
 def get_stream_response_timeout() -> float:
@@ -860,7 +848,7 @@ def normalize_litellm_temperature(
     model_list: Optional[List[Dict[str, Any]]] = None,
     request_overrides: Optional[Dict[str, Any]] = None,
 ) -> float:
-    """Normalize temperature before sending a LiteLLM request."""
+    """Normalize temperature before sending a model request."""
     return llm_generation_params.normalize_litellm_temperature(
         model,
         temperature,
@@ -1064,10 +1052,15 @@ class Config:
     ifind_mcp_endpoint: Optional[str] = None  # 同花顺 iFinD MCP endpoint
     ifind_mcp_token: Optional[str] = None  # iFinD MCP Authorization token
     ifind_mcp_timeout_seconds: float = 30.0  # iFinD MCP 调用超时
-    # iFinD 标准 HTTP API 日线候选（issue #91）：MCP 日线失败后、东财兜底之前
-    # 的同口径整窗候选。凭据与 MCP token 独立，互不混用；默认关。唯一凭据
+    # 默认保留深研 MCP → HTTP 日线顺序。显式选择 HTTP 优先才扩展到个股任务与调度。
+    # 凭据与 MCP token 独立，互不混用。唯一凭据
     # IFIND_HTTP_REFRESH_TOKEN（长期有效，网页版超级命令账号详情可获取）：
     # 进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。
+    ifind_http_daily_first: bool = False
+    ifind_http_financial_first: bool = False
+    ifind_http_profile_first: bool = False
+    ifind_http_details_first: bool = False
+    ifind_http_announcements: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1119,6 +1112,9 @@ class Config:
     # --- Multi-channel LLM config (new) ---
     # LITELLM_CONFIG: path to a standard litellm_config.yaml file (most powerful)
     litellm_config_path: Optional[str] = None
+    # None: disabled. Empty: explicitly configured but unreadable, never fall back.
+    research_deployments: Optional[List[Dict[str, Any]]] = field(default=None, repr=False)
+    scheduler_model_role: bool = False  # Captured at load time, independent of later runtime reloads.
     # Kept for callers reading the effective transport.
     llm_native_transport: str = "native"
     # Internal metadata: which config layer actually produced llm_model_list
@@ -1128,7 +1124,7 @@ class Config:
     # Raw channel names requested through LLM_CHANNELS, including channels that
     # were skipped during parsing because required channel fields were missing.
     llm_channel_names: List[str] = field(default_factory=list)
-    # Pre-built LiteLLM Router model_list (populated from channels, YAML, or legacy keys)
+    # Pre-built model_list (populated from channels, YAML, or legacy keys)
     llm_model_list: List[Dict[str, Any]] = field(default_factory=list)
 
     # Multi-key support: each list is parsed from *_API_KEYS (comma-separated) with single-key fallback
@@ -1174,7 +1170,7 @@ class Config:
     bocha_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     minimax_api_keys: List[str] = field(default_factory=list)  # MiniMax API Keys
     tavily_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
-    coding_plan_search_provider: Literal["minimax", "zhipu"] = "minimax"
+    coding_plan_search_provider: Literal["minimax", "zhipu", "volc"] = "minimax"
     zhipu_api_key: Optional[str] = None  # Reuses LLM_ZHIPU_API_KEY; explicit search opt-in.
     brave_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     serpapi_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
@@ -1187,6 +1183,10 @@ class Config:
 
     # === 新闻与分析筛选配置 ===
     news_max_age_days: int = 3  # 新闻最大时效（天）
+    volc_search_api_key: str = field(default="", repr=False)
+    volc_search_daily_limit: int = 0
+    zhipu_fallback_daily_limit: int = 0
+    news_verify_source_dates: bool = False
     news_strategy_profile: str = (
         "short"  # 新闻窗口策略档位：ultra_short/short/medium/long
     )
@@ -1359,12 +1359,10 @@ class Config:
     )
     report_history_compare_n: int = 0  # History comparison count (0 = disabled)
 
-    # LLM stream safety rails (P0-2 fix). When a streamed LLM response fails
-    # to deliver a chunk within these windows, the consumer raises and the
-    # caller falls back to a non-stream retry (which guarantees usage capture).
+    # Recovery is conditional on the remaining budget and absence of delivered content.
     llm_stream_first_chunk_timeout: float = 10.0  # seconds before first chunk
     llm_stream_idle_chunk_timeout: float = 30.0  # seconds between chunks
-    llm_stream_min_response_chars: int = 200  # short responses are "fake SSE"
+    llm_stream_min_response_chars: int = 200  # trimmed Analyzer stream text
     llm_stream_response_timeout: float = 90.0  # hard cap per LLM call
 
     # PushPlus 推送配置
@@ -1603,21 +1601,41 @@ class Config:
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
-        if self.coding_plan_search_provider not in {"minimax", "zhipu"}:
-            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu")
+        if self.coding_plan_search_provider not in {"minimax", "zhipu", "volc"}:
+            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu or volc")
         if self.coding_plan_search_provider == "zhipu" and not (self.zhipu_api_key or "").strip():
             raise ValueError("CODING_PLAN_SEARCH_PROVIDER=zhipu requires LLM_ZHIPU_API_KEY")
         if self.data_source_profile not in {"legacy", "choice"}:
             raise ValueError("DATA_SOURCE_PROFILE must be legacy or choice")
         if self.financial_primary_source not in {"choice", "ifind"}:
             raise ValueError("FINANCIAL_PRIMARY_SOURCE must be choice or ifind")
-        if self.financial_primary_source == "ifind" and (self.data_source_profile != "choice" or not self.enable_ifind_mcp):
-            raise ValueError("FINANCIAL_PRIMARY_SOURCE=ifind requires DATA_SOURCE_PROFILE=choice and ENABLE_IFIND_MCP=true")
+        if self.financial_primary_source == "ifind" and (
+            self.data_source_profile != "choice" or not (
+                self.enable_ifind_mcp or (
+                    self.ifind_http_eligible and self.ifind_http_daily_first and self.ifind_http_financial_first
+                    and self.ifind_http_profile_first and self.ifind_http_details_first
+                )
+            )
+        ):
+            raise ValueError(
+                "FINANCIAL_PRIMARY_SOURCE=ifind requires DATA_SOURCE_PROFILE=choice and ENABLE_IFIND_MCP=true "
+                "or a configured ENABLE_IFIND_HTTP_API with IFIND_HTTP_{DAILY,FINANCIAL,PROFILE,DETAILS}_FIRST=true"
+            )
         if self.enable_ifind_mcp and self.data_source_profile == "choice":
             if not (self.ifind_mcp_endpoint or '').strip() or not (self.ifind_mcp_token or '').strip():
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_announcements and not self.ifind_http_eligible:
+            raise ValueError("IFIND_HTTP_ANNOUNCEMENTS requires choice profile and configured iFinD HTTP")
+        if self.ifind_http_details_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_DETAILS_FIRST requires ENABLE_IFIND_HTTP_API=true")
+        if self.ifind_http_profile_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_PROFILE_FIRST requires ENABLE_IFIND_HTTP_API=true")
+        if self.ifind_http_financial_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_FINANCIAL_FIRST requires ENABLE_IFIND_HTTP_API=true")
+        if self.ifind_http_daily_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_DAILY_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.enable_ifind_http_api:
             if self.data_source_profile != "choice":
                 raise ValueError("ENABLE_IFIND_HTTP_API requires DATA_SOURCE_PROFILE=choice")
@@ -1682,8 +1700,17 @@ class Config:
     @classmethod
     def reload_for_scheduler(cls) -> "Config":
         """Install scheduled-process config for all consumers of this singleton."""
+        previous = cls._instance
         config = cls._load_from_env(scheduler=True)
         cls._instance = config
+        # 旧 validator 的来源列表在创建时固定。切换策略或账号时与设置页复用同一失效入口。
+        if previous is not None and any(
+            getattr(previous, key, None) != getattr(config, key, None)
+            for key in ("data_source_profile", "enable_ifind_mcp", "ifind_mcp_endpoint",
+                        "ifind_mcp_token", "ifind_mcp_timeout_seconds")
+        ):
+            from src.agent.tools.data_tools import reset_fetcher_manager
+            reset_fetcher_manager()
         return config
 
     @classmethod
@@ -1911,6 +1938,11 @@ class Config:
                     "Invalid SCHEDULER_LITELLM_CONFIG: model_name, model, api_base "
                     "and a resolved api_key are required"
                 ) from None
+            from src.llm.analysis_transport import analysis_plan_ready
+            from src.llm.native_transport import resolve_native_plan
+
+            if not analysis_plan_ready(resolve_native_plan(deployment.model_name, llm_model_list)):
+                raise ValueError("SCHEDULER_LITELLM_CONFIG requires a supported OpenAI-compatible deployment")
             litellm_model = deployment.model_name
             litellm_fallback_models = []
 
@@ -1979,6 +2011,7 @@ class Config:
         quota_path = os.getenv(quota_key, "").strip()
         quota_fallback_deployment = None
         if quota_path:
+            from src.llm.analysis_transport import analysis_plan_ready
             from src.llm.native_transport import resolve_native_plan
 
             backups = cls._parse_litellm_yaml(quota_path)
@@ -1993,7 +2026,7 @@ class Config:
                         *get_configured_llm_models(llm_model_list)}
             if quota_fallback_model in reserved or quota_fallback_model.startswith("__legacy_"):
                 raise ValueError(f"{quota_key} needs a distinct backup alias")
-            if resolve_native_plan(quota_fallback_model, backups) is None:
+            if not analysis_plan_ready(resolve_native_plan(quota_fallback_model, backups)):
                 raise ValueError(f"{quota_key} requires an OpenAI-compatible deployment")
             quota_fallback_deployment = backups[0]
 
@@ -2152,6 +2185,11 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_announcements=parse_env_bool(os.getenv("IFIND_HTTP_ANNOUNCEMENTS"), default=False),
+            ifind_http_details_first=parse_env_bool(os.getenv("IFIND_HTTP_DETAILS_FIRST"), default=False),
+            ifind_http_profile_first=parse_env_bool(os.getenv("IFIND_HTTP_PROFILE_FIRST"), default=False),
+            ifind_http_financial_first=parse_env_bool(os.getenv("IFIND_HTTP_FINANCIAL_FIRST"), default=False),
+            ifind_http_daily_first=parse_env_bool(os.getenv("IFIND_HTTP_DAILY_FIRST"), default=False),
             enable_ifind_http_api=parse_env_bool(os.getenv("ENABLE_IFIND_HTTP_API"), default=False),
             ifind_http_refresh_token=os.getenv("IFIND_HTTP_REFRESH_TOKEN") or None,
             ifind_http_timeout_seconds=float(
@@ -2207,6 +2245,12 @@ class Config:
             quota_fallback_deployment=quota_fallback_deployment,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
             litellm_config_path=litellm_config_path,
+            scheduler_model_role=scheduler,
+            research_deployments=(
+                cls._parse_litellm_yaml(research_path, dedicated=True)
+                if not scheduler and (research_path := os.getenv("DEEP_RESEARCH_LITELLM_CONFIG", "").strip())
+                else None
+            ),
             llm_native_transport=llm_native_transport,
             llm_models_source=llm_models_source,
             llm_channels=llm_channels,
@@ -2279,7 +2323,7 @@ class Config:
             bocha_api_keys=bocha_api_keys,
             minimax_api_keys=minimax_api_keys,
             tavily_api_keys=tavily_api_keys,
-            coding_plan_search_provider=cast(Literal["minimax", "zhipu"], os.getenv("CODING_PLAN_SEARCH_PROVIDER", "minimax").strip().lower()),
+            coding_plan_search_provider=cast(Literal["minimax", "zhipu", "volc"], os.getenv("CODING_PLAN_SEARCH_PROVIDER", "minimax").strip().lower()),
             zhipu_api_key=os.getenv("LLM_ZHIPU_API_KEY", "").strip() or None,
             brave_api_keys=brave_api_keys,
             serpapi_keys=serpapi_keys,
@@ -2291,6 +2335,10 @@ class Config:
                 field_name="NEWS_MAX_AGE_DAYS",
                 minimum=1,
             ),
+            volc_search_api_key=os.getenv("VOLC_SEARCH_API_KEY", "").strip(),
+            volc_search_daily_limit=parse_env_int(os.getenv("VOLC_SEARCH_DAILY_LIMIT"), 0, field_name="VOLC_SEARCH_DAILY_LIMIT", minimum=0),
+            zhipu_fallback_daily_limit=parse_env_int(os.getenv("ZHIPU_FALLBACK_DAILY_LIMIT"), 0, field_name="ZHIPU_FALLBACK_DAILY_LIMIT", minimum=0),
+            news_verify_source_dates=parse_env_bool(os.getenv("NEWS_VERIFY_SOURCE_DATES"), default=False),
             news_strategy_profile=cls._parse_news_strategy_profile(
                 os.getenv("NEWS_STRATEGY_PROFILE", "short")
             ),
@@ -2889,8 +2937,11 @@ class Config:
         )
 
     @classmethod
-    def _parse_litellm_yaml(cls, config_path: str, *, env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
-        """Parse a standard LiteLLM config YAML file into Router model_list.
+    def _parse_litellm_yaml(
+        cls, config_path: str, *, env: Optional[Dict[str, str]] = None, dedicated: bool = False,
+        referenced_keys: Optional[set[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Read model_list from a compatible YAML file. Router settings are ignored.
 
         Supports the ``os.environ/VAR_NAME`` syntax for secret references.
         Returns an empty list on any error (logged, never raises).
@@ -2909,17 +2960,33 @@ class Config:
         path = Path(config_path)
         if not path.is_absolute():
             path = Path(__file__).parent.parent / path
-        if not path.exists():
+        if not dedicated and not path.exists():
             _logger.warning(f"LITELLM_CONFIG file not found: {path}")
             return []
 
         try:
             with open(path, encoding="utf-8") as f:
-                yaml_config = yaml.safe_load(f) or {}
+                if dedicated:
+                    class UniqueLoader(yaml.SafeLoader):
+                        """Reject ambiguous route declarations before YAML discards earlier keys."""
+
+                        def construct_mapping(self, node: Any, deep: bool = False) -> Dict[Any, Any]:
+                            """Check the flattened mapping, including merged keys."""
+                            mapping = super().construct_mapping(node, deep)
+                            if len(mapping) != len(node.value):
+                                raise ValueError("Duplicate deployment key")
+                            return mapping
+
+                    yaml_config = yaml.load(f, Loader=UniqueLoader)
+                else:
+                    yaml_config = yaml.safe_load(f) or {}
         except Exception as e:
-            _logger.warning(f"Failed to parse LITELLM_CONFIG: {e}")
+            if not dedicated:
+                _logger.warning(f"Failed to parse LITELLM_CONFIG: {e}")
             return []
 
+        if dedicated and (not isinstance(yaml_config, dict) or set(yaml_config) != {"model_list"}):
+            return []
         model_list = yaml_config.get("model_list", [])
         if not isinstance(model_list, list):
             _logger.warning("LITELLM_CONFIG: model_list must be a list")
@@ -2927,12 +2994,20 @@ class Config:
 
         # Resolve os.environ/ references in string params
         for entry in model_list:
+            if dedicated and (not isinstance(entry, dict) or not isinstance(entry.get("litellm_params", {}), dict)):
+                return []
             params = entry.get("litellm_params", {})
             for key in list(params.keys()):
                 val = params.get(key)
                 if isinstance(val, str) and val.startswith("os.environ/"):
                     env_name = val.split("/", 1)[1]
-                    params[key] = os.getenv(env_name, env.get(env_name, "") if env is not None else "")
+                    if referenced_keys is not None:
+                        referenced_keys.add(env_name)
+                    if dedicated and env is not None and env_name in env:
+                        # Settings validation must see proposed values, including an explicit clear.
+                        params[key] = env[env_name]
+                    else:
+                        params[key] = os.getenv(env_name, env.get(env_name, "") if env is not None else "")
                     if key == "api_key" and not params[key].strip():
                         entry["missing_api_key_reference"] = True
 
@@ -3030,7 +3105,7 @@ class Config:
     def _channels_to_model_list(
         cls, channels: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Convert parsed LLM channels to LiteLLM Router model_list format.
+        """Convert parsed LLM channels to model_list format.
 
         Mapping follows:
         - LiteLLM providers: https://docs.litellm.ai/docs/providers
@@ -3358,24 +3433,78 @@ class Config:
             # 第二十四轮：该 HTTP 段仅保留在全局契约（深研报告/维度缓存身份
             # 不变）；与日线口径无关的普通财务缓存身份见
             # ``financial_cache_contract``，不再随 HTTP 开关翻转失效。
+            if self.ifind_http_eligible and self.financial_primary_source == "ifind":
+                contract += "-flow-close-v3" if self.enable_ifind_mcp and self.ifind_http_financial_first else "-flow-close-v2"
+            if self.enable_ifind_http_api and self.ifind_http_daily_first:
+                return contract + "-ifind-http-daily-first-v1"
             return contract + ("-ifind-http-daily-v1" if self.enable_ifind_http_api else "")
         return "legacy"
 
     @property
-    def financial_cache_contract(self) -> str:
-        """财务/基本面缓存身份（本轮审查收敛：不再含 HTTP 开关段）。
+    def http_profile_enabled(self) -> bool:
+        return self.ifind_http_profile_first and self.ifind_http_eligible
 
-        标准 HTTP 财务/公司快照仅在个股深研授权上下文出站（非深研普通
-        基本面专项保持 MCP/Choice 原路径）——非深研的财务来源与 HTTP 开关
-        无关，本身份不再随开关翻转（非深研调用、预算、缓存均不被该开关
-        改变）。深研身份的 HTTP 段由消费键的深研段承载（base.py 深研缓存
-        键 ``|d1`` 在开关开启时附加 ``-http-fin-v1``）；深研报告/维度缓存
-        继续使用含 HTTP 段的完整 ``data_source_contract``。写入与读取两侧
-        必须同用本属性。开关翻转/本收敛落地时既有按旧身份写入的财务缓存
-        一次性失效重取（保留可读不命中，既有回滚语义不变）。
-        """
+    @property
+    def http_profile_active(self) -> bool:
+        """共享基本面聚合仅授权个股、调度、问股、专项和深研。"""
+        return self.http_profile_enabled and self._research_scope
+
+    @property
+    def http_details_enabled(self) -> bool:
+        return self.ifind_http_details_first and self.ifind_http_eligible
+
+    @property
+    def http_details_active(self) -> bool:
+        return self.http_details_enabled and self._research_scope
+
+    @property
+    def details_cache_suffix(self) -> str:
+        if not self.http_details_enabled:
+            return ""
+        from data_provider.ifind_http_details import observation_day
+        from src.core.research_run import current_research
+        return f"-detail1-{observation_day():%Y%m%d}-r{int(current_research.get() is not None)}"
+
+    @property
+    def _research_scope(self) -> bool:
+        from src.core.research_run import current_research
+        return _ordinary_financial.get() or current_research.get() is not None or _agent_profile.get() is True
+
+    @property
+    def profile_cache_suffix(self) -> str:
+        if not self.http_profile_enabled:
+            return ""
+        from data_provider.ifind_http_daily_adapter import profile_trade_day
+        day = profile_trade_day()
+        return f"-profile1-{day:%Y%m%d}" if day else "-profile1-unknown"
+
+    @property
+    def ordinary_http_financial_active(self) -> bool:
+        return (
+            self.ifind_http_financial_first and (
+                _ordinary_financial.get()
+                or (self.financial_primary_source == "ifind" and _agent_profile.get() is True)
+            )
+            and self.ifind_http_eligible
+        )
+
+    @property
+    def ifind_http_eligible(self) -> bool:
+        timeout = float(self.ifind_http_timeout_seconds or 0)
+        return (
+            self.data_source_profile == "choice" and self.enable_ifind_http_api
+            and bool((self.ifind_http_refresh_token or "").strip())
+            and math.isfinite(timeout) and timeout > 0
+        )
+
+    @property
+    def financial_cache_contract(self) -> str:
+        """普通快照和专项按实际策略隔离，深研仍在原消费键中分段。"""
         if self.data_source_profile == "choice":
-            return self._choice_contract_base
+            contract = self._choice_contract_base + ("-http-fin-v1" if self.ordinary_http_financial_active else "")
+            if self.http_details_active:
+                contract += self.details_cache_suffix
+            return contract + (self.profile_cache_suffix if self.http_profile_active else "")
         return "legacy"
 
     def get_effective_news_window_days(self) -> int:
@@ -3472,6 +3601,8 @@ class Config:
         issue #47：只认 MiniMax 或本机智谱套餐。残留的 Bocha/Brave/SerpAPI/
         Anspire/Tavily/SearXNG 配置不构成搜索能力，也不能抑制缺搜索告警。
         """
+        if self.coding_plan_search_provider == "volc":
+            return bool(self.volc_search_api_key.strip() and self.volc_search_daily_limit > 0)
         if self.coding_plan_search_provider == "zhipu":
             return bool(self.zhipu_api_key)
         return bool(self.minimax_api_keys)
@@ -3604,8 +3735,7 @@ class Config:
 
         # --- LLM availability ---
         # llm_model_list is populated for YAML / channels / managed legacy keys.
-        # Other LiteLLM-native providers (for example cohere/*) run through the
-        # direct litellm env path and therefore do not populate llm_model_list.
+        # Legacy direct-env names remain valid settings. Dispatch still requires a supported deployment.
         has_direct_env_model = bool(self.litellm_model) and _uses_direct_env_provider(
             self.litellm_model
         )
@@ -3767,7 +3897,7 @@ class Config:
             issues.append(
                 ConfigIssue(
                     severity="info",
-                    message="未配置套餐搜索能力（MiniMax 或智谱 Coding Plan），新闻搜索功能将不可用",
+                    message="未配置套餐搜索能力或获授权的火山网页搜索，新闻搜索功能将不可用",
                     field="CODING_PLAN_SEARCH_PROVIDER",
                 )
             )
@@ -4049,7 +4179,7 @@ class Config:
     def _native_vision_credentials_present(self) -> bool:
         """原生接管已覆盖生效 Vision 别名时不发 legacy 缺钥告警。
 
-        仅在 ``LLM_NATIVE_TRANSPORT=native`` 且生效 Vision 别名可被原生
+        仅在生效 Vision 别名可被原生
         完全接管时成立：凭据以部署声明为准（部署 ``api_key`` 或显式
         ``authorization`` 附加头）。判定走共享 ``resolve_native_plan``，
         不在此重复路由规则；不可接管（含缺 key 的部署）时保持既有缺钥
@@ -4097,6 +4227,30 @@ class Config:
 
 
 # === 便捷的配置访问函数 ===
+_ordinary_financial = ContextVar("ordinary_financial", default=False)
+_agent_profile: ContextVar[Optional[bool]] = ContextVar("agent_profile", default=None)
+
+
+@contextmanager
+def agent_profile_scope(enabled: bool = True) -> Iterator[None]:
+    """问股与调度工具共用资料和财务授权，禁止标记向嵌套调用传递。"""
+    token = _agent_profile.set(enabled and _agent_profile.get() is not False)
+    try:
+        yield
+    finally:
+        _agent_profile.reset(token)
+
+
+@contextmanager
+def ordinary_financial_scope(enabled: bool = True) -> Iterator[None]:
+    """个股分析、自选股调度与专项入口，避免授权其他共享 manager 的入口。"""
+    token = _ordinary_financial.set(enabled)
+    try:
+        yield
+    finally:
+        _ordinary_financial.reset(token)
+
+
 def get_config() -> Config:
     """获取全局配置实例的快捷方式"""
     return Config.get_instance()
@@ -4110,9 +4264,7 @@ def get_config() -> Config:
 def get_api_keys_for_model(model: str, config: Config) -> List[str]:
     """Return explicitly managed API keys for a litellm model (legacy path only).
 
-    When llm_model_list is populated (channels / YAML), the Router handles key
-    selection, so this function is not needed.  Kept for backward compat when
-    no Router is built and a direct litellm.completion() call is needed.
+    YAML and channel deployments resolve credentials from their own entries.
     """
     provider = _get_litellm_provider(model)
     if provider in {"gemini", "vertex_ai"}:

@@ -16,9 +16,13 @@ from src.core.research_run import (
     research_dimension,
 )
 from src.llm.attempt import (
+    ENTRY_AGENT,
     ENTRY_ANALYSIS,
+    ENTRY_CHANNEL_TEST,
+    ENTRY_SECTOR,
     ENTRY_MARKET_REVIEW,
     ENTRY_SCREEN_RERANK,
+    ENTRY_VISION,
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
     STATUS_OK,
@@ -275,10 +279,11 @@ def _new_attempt(kwargs: dict[str, Any]) -> ModelAttempt:
     # Message fingerprints are captured for the entries whose per-attempt
     # audit rows replace (ordinary report, #183) or join (market review,
     # #194) legacy winner rows: the rows must keep the same metadata the
-    # legacy winner row carried. Other entries' rows never carried
+    # legacy winner row carried. Chat summaries retain their previous HMACs.
+    # Other entries' rows never carried
     # fingerprints, so admission there stays free of extra hashing/key IO.
     hmac_fields: dict[str, Any] = {}
-    if entry in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW):
+    if entry in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW) or (entry == ENTRY_AGENT and purpose == "chat_summary"):
         messages = kwargs.get("messages")
         if isinstance(messages, list):
             from src.llm.usage import build_message_hmacs
@@ -429,8 +434,8 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
 
     Exactly one row per attempt: rows with real provider usage (including
     failures that carried provider usage and each parameter-recovery/
-    fallback retry) keep their normalized fields; for the ordinary report
-    and market review entries an actual outbound whose provider never
+    fallback retry) keep their normalized fields; for report, market review, rerank
+    image extraction, sector and probe entries an actual outbound whose provider never
     reported usage still owns one unknown row — the numeric compatibility
     columns keep the legacy 0 representation while the normalized columns
     stay NULL and cache_observation stays ``no_usage``, so dashboards can
@@ -450,7 +455,8 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
 
     # Audit rows keep the requested model identity (consistent with the
     # historical rows); the wire-model distinction lives in the attempt ledger.
-    model_for_usage = attempt.target_model or attempt.wire_model
+    # A settings probe may contain arbitrary unsaved draft identifiers.
+    model_for_usage = entry if entry == ENTRY_CHANNEL_TEST else attempt.target_model or attempt.wire_model
     if not model_for_usage or model_for_usage == "error":
         return
 
@@ -479,10 +485,9 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
     # Per-physical-outbound audit: an outbound attempt whose provider never
     # reported usage still gets its row at final state — never earlier, so
     # late raw usage adoption (stream tail, error body) cannot be masked by
-    # the usage_record_id guard. Ordinary report, market review and screening
-    # rerank (#187) share the same rule (one row per physical attempt);
-    # other entries keep usage-only rows.
-    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK) or not attempt.outbound:
+    # the usage_record_id guard. Only the entries below retain unknown rows.
+    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK,
+                     ENTRY_VISION, ENTRY_SECTOR, ENTRY_CHANNEL_TEST) or not attempt.outbound:
         return
     if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
         return
@@ -522,7 +527,7 @@ def adopt_raw_stream_usage(
     with attempt.persist_lock:
         if attempt.usage_presence != "unset":
             return
-        if not raw_usage:
+        if raw_usage is None:  # An explicit empty object carries no counts but was observed.
             attempt.usage_presence = "absent"
             return
         attempt.usage_presence = "provided"
@@ -597,8 +602,11 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         if run is not None:
             from src.config import get_config
 
-            response_cap = get_config().llm_stream_response_timeout
-            if agent_budget and remaining is not None and remaining < response_cap:
+            config = run.report_config if run.model_scope and run.report_config else get_config()
+            response_cap = config.llm_stream_response_timeout
+            if run.model_scope and deadline == run.deadline:
+                budget_phase = "report_budget"
+            elif agent_budget and remaining is not None and remaining < response_cap:
                 budget_phase = "report_budget" if deadline == run.deadline else "call_budget"
             kwargs["timeout"] = min(float(kwargs["timeout"]), response_cap)
         release = _start_request(slots, kwargs, started, attempt)

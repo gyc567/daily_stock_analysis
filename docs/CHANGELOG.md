@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 补记行业专项、深研联动、渠道测试和 Agent 直调请求的模型用量，避免会话摘要重复入账，并在用量页区分行业专项与渠道测试。
+- [新功能] 可选火山 Web 搜索，API 与调度共享日预算，瞬时失败可独立授权智谱套餐后备，默认关闭。
+- [改进] 新闻按相关性筛选后去重，保留不同日期和涨跌数值；可选核验缺失的来源日期。
+- [新功能] 普通分析和深研可显式启用 iFinD HTTP 公告目录，区分发布时间与公告日，保留版本与历史回读，默认不下载正文。
+
+- [修复] iFinD 深研资金查询遇到可恢复异常时在原预算内最多补取一次。缺最新收盘日时保留历史金额、降级评分，收紧缓存日期校验并更新 2027 年交易日历依赖。
+
+- [修复] 普通报告与调度的供应链补充提取共享最多 30 秒，超时后保留主分析并按已有资料降级。并发等待不再回读上一轮过期资料。
+- [修复] 拒绝交易所与个股身份冲突的资金查询，按当前配置更新 iFinD 日线与核验账号，并检查十大股东股数单位、总股本和合计持股。
+
+- [修复] 自选股调度与问股沿用 iFinD HTTP 优先配置，双开时核验 MCP 资金原表和缩放预览，避免单位冲突导致当日窗口缺失。
+
+- [改进] iFinD 财务主源支持完整标准 HTTP 配置独立启动，关闭 MCP 后旧凭据不再触发资金查询或诊断探测。
+
+- [改进] 新增默认关闭的 `IFIND_HTTP_DETAILS_FIRST`，可通过 iFinD 标准 HTTP 查询主营分产品和十大股东，核对披露日、合并金额、股数和占比，未核实的字段保留缺口。
+
+- [改进] 新增默认关闭的 `IFIND_HTTP_PROFILE_FIRST`，按已完成交易日核验 iFinD PE TTM、PB MRQ 和市值，复用申万一级目录、公司资料及概念查询，关闭 MCP 时阻止交叉验证使用遗留凭据。
+
+- [改进] 新增默认关闭的 `IFIND_HTTP_FINANCIAL_FIRST`，手动个股及专项可优先用 iFinD HTTP 读取财务快照和历史主力资金，仅 HTTP 时未定稿的资金窗口不参与当日评分。
+- [改进] 新增默认关闭的 `IFIND_HTTP_DAILY_FIRST`，手动普通个股分析和个股深研可优先用 iFinD 标准 HTTP 日线，保留同源扩窗和原有降级顺序。
+
+- [修复] 普通个股与 Agent 趋势分析按交易所本地日期对齐历史日线和盘中报价，避免混合日期类型导致均线计算中断。
+- [文档] 补充 Luna 共用账号和独立深研配置示例，区分智谱套餐搜索与按次计费接口。
+- [修复] 双轨深研拒绝采用拒答和冲突终稿，校验工具续轮推理项，补记嵌套错误用量，并隔离回滚 Chat 后的在途任务与生成缓存。
+- [改进] 双轨深研支持重载切换 medium 与 high，逐请求记录档位回显，拒绝采用冲突回显的正文和工具调用。
+- [修复] 深研经理终稿可识别完整 JSON 对象末尾多出的单个右花括号，保留有效正文和原请求用量。
+- [新功能] 双轨深研可用 DEEP_RESEARCH_LITELLM_CONFIG 指定独立 Responses 部署，默认 medium。探索工具、文本与终稿共用任务快照，按部署隔离生成缓存，历史报告保留逐笔用量。
+
+- [修复] 图片识股按每次实际模型请求记录用量，重试分别计量，未出站不记账。用量页新增图片识股分类。
+
+- [修复] 普通分析按 LLM_STREAM_MIN_RESPONSE_CHARS 检查流式正文长度，默认 200 字符。已交付的短响应不重放。同步更新中英文模型指南、YAML 模板和超时说明。
+
+- [修复] 非流式模型响应解析失败时仍记录供应商实报用量，保留失败状态，避免大盘复盘将已知用量记为未知（#205、#206）。
+- [修复] 其他线程关闭原生模型流时，正在等下一帧的调用方会及时退出，避免无截止时间时一直等待（#210）。
+- [修复] 原生模型请求取消时先唤醒读取线程并等待退出，再关闭响应和连接池，避免 macOS 上连接已断开但线程仍滞留到读取超时（#210）。
+- [修复] 流式与非流式模型请求收到超过 64 KiB、至多 32 MiB 的 JSON 错误响应时，保留供应商实报用量，按实际请求分别记账（#210）。
+- [修复] Agent 同别名切换部署时保留原始温度，拒绝非有限工具参数、非法工具类型和错误结束帧。普通分析和 Agent 的流式截断状态不再被后续成功帧覆盖（#210）。
+- [修复] 流式模型请求收到 HTTP 200 普通 JSON 时，首笔失败请求的实报用量与非流式回退用量分别记账（#210）。
+- [改进] 模型推理统一通过固定版本的上游引擎发送和解码，移除旧发送与重复纠错，保留旧配置和账号边界，补齐 Agent 路由预检与冻结基线，识图预检不借用同名限额备用。见[升级与回滚](llm-native-transport.md)。
+- [修复] 问股与投研 Agent 切换模型或账号时保留配对工具结果、隔离私有字段，非法工具分片不执行、不重放（#207）。
+- [修复] 设置探测与普通分析共用模型发送入口，按部署处理温度和凭据，校验调度配置与限额备用，手动大盘任务向队列返回已保存报告，定时自选与大盘任务历史保存失败时不再误报成功（#206）。
+- [改进] 普通个股分析和共用文本生成入口沿用固定版本的上游模型请求与解码，保留逐请求审计、账号隔离和备用授权，参数纠正仅在当前部署生效（#205）。
+- [改进] 产业链提取、研究评分直调、图片识股、热点摘要与候选重排共用上游模型引擎，按实际部署处理生成参数，保留各入口的限额备用权限和失败处理，并修复非流式 HTTP 200 错误响应漏记实报用量的问题（#208）。
 - [改进] 深度投研首屏补充判断依据与后续观察，维度子报告及基本面、财务和板块专项使用更直接的研究表述，并明确增速差的方向与单位（#201）。
 - [修复] 调度派生的 Serenity 产业链报告不再被模型拒绝工具参数：`analyze_capacity_outlook` 的 `benchmark_utilization` 参数类型从非法的 `float` 改为标准 `number`，工具其余契约不变。
 - [修复] 调度状态/日志 API 不再对同一轮任务同时显示 running 与终态：已被终态覆盖的 running 开始行在排序与分页前排除，终态与历史记录原样保留，见 `docs/scheduled-watchlist-user-guide.md` §4.4。
@@ -24,7 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] 内置选股日线资格确定性与合格性（PR #194 独立复审）：同一交易日的矛盾日线观测整组不合格（不再因数据行顺序翻转突破资格与量比评分），完全一致的重复观测折叠为一行，不可能 K 线（最高价低于实体等）整行剔除并披露；截止会话日自身冲突/畸形时整体不可用。详见 `docs/alphasift-compat.md` 日线富化小节。
 - [修复] 热点详情预取沿用列表请求的生效引擎（PR #194 独立复审）：带详情的热点刷新不再把内置榜单混上外部详情或写错缓存命名空间；一次列表请求恰好一次外部探测。详见 `docs/alphasift-compat.md` 热点小节。
 - [文档] #194 独立复审文档一致性：修正 `/status` 探测、内置选股 engine 省略语义与响应投影、晋升/读回门宽度、兼容回退下的 status/install/后台任务描述，并把策略 YAML 与日线特征模块纳入第三方归因范围。
-- [修复] 普通原生传输 header 等待同样受共享调用总预算的绝对截止（#182–#186 批次验收）：所有原生物理请求（普通分析/渠道测试与 Agent 窗口路径）统一经既有 owning send+body 泵发送，半截响应 header 的逐字节滴灌不再借 httpx 不活动超时把 send 拖到滴灌节奏（.45s 预算下 stream 与 JSON 曾拖到 ~1.6s，现按预算及时终结并物理关闭），超时统一归属 `response_total`；流式 header 等待核对停止事实（send 在途零出站及时终局），非流式保持已 admitted 调用跨 header/body 边界一致跑完并按取消事实记账；物理已接受的尝试超时仍恰好一行审计（出站事实、`timeout` 终态），请求未完整写出不计出站，部署/参数回退继续共享同一总预算。默认/留空传输行为不变。回归 `python -m pytest tests/test_llm_native_transport.py tests/test_agent_native_transport.py tests/test_litellm_fallback_pricing.py tests/test_minimax_reasoning_dispatch.py tests/test_model_attempt_ledger.py tests/test_model_concurrency.py`。
+- [修复] 普通原生传输 header 等待同样受共享调用总预算的绝对截止（#182–#186 批次验收）：所有原生物理请求（普通分析/渠道测试与 Agent 窗口路径）统一经既有 owning send+body 泵发送，半截响应 header 的逐字节滴灌不再借 httpx 不活动超时把 send 拖到滴灌节奏（.45s 预算下 stream 与 JSON 曾拖到 ~1.6s，现按预算及时终结并物理关闭），超时统一归属 `response_total`；流式 header 等待核对停止事实（send 在途零出站及时终局），非流式保持已 admitted 调用跨 header/body 边界一致跑完并按取消事实记账；物理已接受的尝试超时仍恰好一行审计（出站事实、`timeout` 终态），请求未完整写出不计出站，部署/参数回退继续共享同一总预算。默认/留空传输行为不变。回归 `python -m pytest tests/test_llm_native_transport.py tests/test_agent_native_transport.py tests/test_litellm_fallback_pricing.py tests/test_model_attempt_ledger.py tests/test_model_concurrency.py`。
 - [新功能] 承接旧 AlphaSift 入口、任务和热点到内置兼容引擎（issue #182）：`ALPHASIFT_ENABLED=true` 且外部包可确认缺失时，省略 engine 的旧客户端入口（status/strategies/screen 同步与入队/旧任务读回/热点与详情）由内置兼容路径承接——pinned 八策略清单与上游 Apache-2.0 归因保留，热点摘要按 runtime profile 决定原生路由且失败直落本地摘要并披露 `summary_source`；不支持的情形保持显式 external 424 语义与晋升写入口既有门，默认与回滚行为不变。语义、回归与端到端验收见 `docs/builtin-screening.md` 与 `docs/alphasift-compat.md`。
 - [修复] 内置兼容引擎独立复审修复（issue #182）：内置执行门与历史读回宽门分离（外部已装或异常时显式 `engine=builtin` 的同步与排队请求 403 且零副作用，历史读回、omitted 与显式 external 行为不变）；status/strategies/hotspots 入口单次外部探测共享判定，`/strategies` 新增可选 `engine=builtin|external` 查询（省略仍为生效默认）；日线富化上限冻结进 params 并在重放复用、日线历史改由入围行观测时钟最早值界定（盘后墙钟抓取不再泄漏当日收盘 bar）；Web 选股页开启与挂载共用同一 status 应用、恢复任务按不可变初值保持引擎与目录归属、引擎切换加载所选目录并防过期响应覆盖与旧策略提交。
 - [新功能] 大盘、深研及专项的报告直调点迁移原生传输（issue #186，opt-in `LLM_NATIVE_TRANSPORT=native` 续接 #183/#185 边界）：产业链数据与研究评分等既有 LiteLLM 直调点经共享非流式 shim（`native_completion_text`）直连已验证形态部署，与 Agent/分析路径共用 MiniMax effort 与生成参数准备及已学习的参数恢复缓存（重复提取不再重发已知被拒参数），直调未给显式预算时套用 `LLM_STREAM_RESPONSE_TIMEOUT` 每调用硬上限（无界请求不得占住并发名额）；原生分支取生效配置角色别名，legacy 分支保持既有请求形状不变。`LLMSubjectiveScoringService` 保持其取消安全的既有 LiteLLM 路径（deferred，另票再议）。回归 `python -m pytest tests/test_report_native_direct_calls.py tests/test_supply_chain_report_service.py tests/test_model_concurrency.py`，语义见 `docs/llm-native-transport.md`。

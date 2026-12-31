@@ -25,8 +25,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlparse
 
-from src.config import get_config
-from src.services.stock_code_utils import normalize_code
+from src.config import Config, get_config
+from src.services.stock_code_utils import normalize_research_code
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
@@ -185,6 +185,14 @@ _cache_lock = threading.Lock()
 
 def _cacheable_report(result: Dict[str, Any]) -> bool:
     """Do not freeze a failed optional verification as a successful day cache."""
+    from src.deep_research_dims.dim_cache import _business_carries_product_failure
+
+    if result.get("announcements", {}).get("status") in ("partial", "unavailable"):
+        return False
+    if get_config().http_details_enabled and _business_carries_product_failure(
+        (result.get("dimensions") or {}).get("business") or {}
+    ):
+        return False
     return result.get("status") in ("success", "ok") and not any(
         field.get("source_errors")
         for dim in (result.get("dimensions") or {}).values()
@@ -226,7 +234,8 @@ def _date_key(code: str, dims: Optional[List[str]] = None) -> str:
         dims_fp = "full"
     else:
         dims_fp = ",".join(sorted(resolved))
-    return f"{get_config().data_source_contract}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
+    config = get_config()
+    return f"{config.data_source_contract}{config.profile_cache_suffix}{config.details_cache_suffix}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
 
 
 # 报告产物目录：项目根/reports/deep_research/（对齐 notification.py 的 reports/ 约定）
@@ -253,6 +262,11 @@ _dual_track_adapter_lock = threading.Lock()
 def _get_dual_track_adapter() -> Any:
     """获取（缓存的）双轨引擎 LLM adapter；配置重载后按 Config 同一性重建。"""
     global _dual_track_adapter, _dual_track_adapter_config
+    run = current_research.get()
+    if run and run.report_config is not None:
+        from src.agent.llm_adapter import LLMToolAdapter
+
+        return LLMToolAdapter(run.report_config)
     with _dual_track_adapter_lock:
         config = get_config()
         if _dual_track_adapter is None or config is not _dual_track_adapter_config:
@@ -264,9 +278,23 @@ def _get_dual_track_adapter() -> Any:
 
 
 def get_deep_research_engine() -> str:
-    """当前深度投研引擎：legacy | dual_track（默认 legacy，见 config_registry）。"""
+    """Return the configured report engine, preserving the legacy fallback for unknown values."""
     engine = str(getattr(get_config(), "deep_research_engine", "legacy") or "legacy")
     return engine if engine in ("legacy", "dual_track") else "legacy"
+
+
+def snapshot_report_config(config: Config) -> Config:
+    """Freeze deployment references when accepting a task, before scheduling the worker."""
+    from copy import copy, deepcopy
+
+    snapshot = copy(config)
+    snapshot.research_deployments = deepcopy(getattr(config, "research_deployments", None))
+    if snapshot.research_deployments is None:
+        snapshot.llm_model_list = deepcopy(config.llm_model_list)
+        snapshot.quota_fallback_deployment = deepcopy(config.quota_fallback_deployment)
+        snapshot.litellm_fallback_models = list(config.litellm_fallback_models)
+        snapshot.openai_api_keys = list(config.openai_api_keys)
+    return snapshot
 
 
 class DeepResearchInputError(ValueError):
@@ -345,7 +373,7 @@ def normalize_a_share(raw_code: str) -> str:
     if not raw_code or not str(raw_code).strip():
         raise DeepResearchInputError("股票代码不能为空")
 
-    normalized = normalize_code(str(raw_code).strip())
+    normalized = normalize_research_code(str(raw_code).strip())
     if not normalized:
         raise DeepResearchInputError(f"无法识别的股票代码：{raw_code}")
 
@@ -358,6 +386,17 @@ def normalize_a_share(raw_code: str) -> str:
 
 
 from src.core.research_run import ResearchRun, current_research
+
+
+def _report_usage(run: ResearchRun, report_id: str | None) -> Dict[str, Any]:
+    """Use one receipt format for completion, persisted history and late stream cleanup."""
+    from src.llm.attempt import attempts_detail, summarize_attempts
+
+    usage = summarize_attempts(run.attempts, origin_run_id=run.run_id, origin_report_id=report_id)
+    usage["attempt_records"] = attempts_detail(run.attempts)
+    if run.model_route:
+        usage["route"] = run.model_route
+    return usage
 
 
 class DeepResearchService:
@@ -406,10 +445,45 @@ class DeepResearchService:
         """生成一份深度投研报告并落盘。返回 {report_id, status, markdown, ...}。
 
         dims：维度子集（省钱模式），None/空 = 全部；force_refresh：跳过维度缓存。
-        30min 内同一股票重复查询直接返回缓存（报告完全一致）。
+        可复用的日缓存按股票、范围及授权模型路由隔离。
         """
         run = current_research.get()
         code = normalize_a_share(raw_code)
+        config = run.report_config if run and run.report_config is not None else get_config()
+        engine = config.deep_research_engine if run and run.report_config is not None else get_deep_research_engine()
+        if engine == "dual_track" and run and run.report_config is None:
+            config = run.report_config = snapshot_report_config(config)
+        dedicated = None
+        if engine == "dual_track" and config.research_deployments is not None:
+            from src.agent.deep_research.responses import ReportResponses
+
+            if config._agent_mode_explicit and not config.agent_mode:
+                raise DeepResearchInputError("Agent mode is not enabled")
+            try:
+                dedicated = ReportResponses(config)
+            except ValueError:
+                raise DeepResearchInputError("Invalid DEEP_RESEARCH_LITELLM_CONFIG") from None
+            if run is not None:
+                run.model_route = dedicated.route
+        cache_key = _date_key(code, dims)
+        if (getattr(config, "coding_plan_search_provider", None) in ("volc", "zhipu")
+                or getattr(config, "minimax_api_keys", None) or getattr(config, "news_verify_source_dates", False) is True):
+            from src.search_service import search_policy_scope
+            cache_key += ":web:" + search_policy_scope(config)
+        catalog_enabled = getattr(config, "ifind_http_announcements", False) is True
+        if catalog_enabled:
+            from data_provider.ifind_http_daily_adapter import _credential_fingerprint
+            scope_id = _credential_fingerprint(config.ifind_http_refresh_token or "")
+            cache_key += f":announcements:{scope_id}:{config.get_effective_news_window_days()}"
+        if engine == "dual_track":
+            from src.llm.analysis_transport import chat_research_scope
+
+            scope = dedicated.scope if dedicated else chat_research_scope(config)
+            cache_key += ":" + scope
+            if run is not None:
+                run.model_scope = scope
+        if run is not None:
+            run.report_cache_key = cache_key
         name = (raw_name or "").strip()
         if not name and (run is None or (run.stop_reason is None and run.remaining() > 0)):
             # 前端未传名称时反查真实中文名，避免元数据 stock_name 退化成代码
@@ -417,11 +491,12 @@ class DeepResearchService:
 
         # ── 报告级日缓存查找（同一天内不重复生成，force_refresh 时跳过）──────────
         if not force_refresh:
-            cache_key = _date_key(code, dims)
             now = time.time()
             with _cache_lock:
                 cached = _report_cache.get(cache_key)
             if cached and _cacheable_report(cached[2]) and _day_cache_capital_within_boundary(cached[2]):
+                if run is not None:
+                    run.check()
                 cached_id, cached_ts, cached_result = cached
                 logger.info(
                     "[DeepResearch] 日缓存命中 %s（%.0fs前生成），直接返回缓存报告",
@@ -446,7 +521,7 @@ class DeepResearchService:
                         "cache_hit": True,
                     }
                     # 透传双轨增量字段（engine/dimensions/guardrail_events/dims_degraded）
-                    for _k in ("engine", "dimensions", "guardrail_events", "dims_degraded", "final_conclusion", "model_usage"):
+                    for _k in ("announcements", "engine", "dimensions", "guardrail_events", "dims_degraded", "final_conclusion", "model_usage"):
                         if _k in cached_result:
                             done_event[_k] = cached_result[_k]
                     # B4 冻结接口：缓存载荷里的列表可能过期/被清理，done 按当前
@@ -456,6 +531,8 @@ class DeepResearchService:
                 # 追加 cache_hit 标记，前端据此显示"来自缓存"
                 cached_result = dict(cached_result)
                 cached_result["cache_hit"] = True
+                if run is not None:
+                    cached_result["run_id"] = run.run_id
                 cached_result["available_dim_reports"] = self._available_dim_reports(cached_id)
                 return cached_result
 
@@ -468,7 +545,7 @@ class DeepResearchService:
         # 引擎分发：dual_track=双轨多维度；legacy=单循环（默认）
         dims_payload: Optional[Dict[str, Any]] = None
         guardrail_events: List[Any] = []
-        if get_deep_research_engine() == "dual_track":
+        if engine == "dual_track":
             _emit = progress_callback or (lambda _e: None)
             _emit({"type": "thinking", "step": 0, "message": "使用双轨多维度引擎生成..."})
             from src.agent.deep_research.orchestrator import run_dual_track
@@ -476,10 +553,10 @@ class DeepResearchService:
             dt_result = run_dual_track(
                 stock_code=code,
                 stock_name=name,
-                llm_adapter=_get_dual_track_adapter(),
+                llm_adapter=dedicated or _get_dual_track_adapter(),
                 progress_callback=progress_callback,
                 explore_max_steps=int(
-                    getattr(get_config(), "deep_research_dim_max_steps", 8) or 8
+                    getattr(config, "deep_research_dim_max_steps", 8) or 8
                 ),
                 dims_filter=set(dims) if dims else None,
                 force_refresh=force_refresh,
@@ -514,12 +591,17 @@ class DeepResearchService:
         # 在途尝试可能在编排返回后才 release；落盘与 done 前用运行账本
         # 重刷用量（同一批 attempt 对象，迟到 usage 反映在最终快照里）。
         if run is not None and getattr(result, "usage", None):
-            from src.llm.attempt import attempts_detail, known_total_tokens, summarize_attempts
+            from src.llm.attempt import known_total_tokens
 
-            refreshed = summarize_attempts(run.attempts, origin_run_id=run.run_id, origin_report_id=report_id)
-            refreshed["attempt_records"] = attempts_detail(run.attempts)
+            refreshed = _report_usage(run, report_id)
             result.usage = refreshed
             result.total_tokens = known_total_tokens(refreshed)
+
+        # 仅附加到本地结构化产物。模型调用、正文和网页新闻证据均不接触目录。
+        extras: Dict[str, Any] = {}
+        if catalog_enabled and dims_payload is not None and not (run and (run.stop_reason or run.finalized)):
+            from data_provider.ifind_announcements import report_catalog
+            extras["announcements"] = report_catalog(code, config)
 
         # 写 Markdown 文件（即使 partial 也写，保证有产物）
         markdown = result.markdown or ""
@@ -575,6 +657,7 @@ class DeepResearchService:
                             "model_usage": getattr(result, "usage", None),
                             "guardrail_events": guardrail_events,
                             "dimensions": dims_payload,
+                            **extras,
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -623,6 +706,7 @@ class DeepResearchService:
             done_event["available_dim_reports"] = (
                 self._available_dim_reports(report_id) if write_ok else []
             )
+            done_event.update(extras)
             done_event["dimensions"] = dims_payload
             done_event["guardrail_events"] = guardrail_events
             done_event["dims_degraded"] = list(result.missing_layers)
@@ -651,6 +735,7 @@ class DeepResearchService:
         }
         if dims_payload is not None:
             return_dict["engine"] = "dual_track"
+            return_dict.update(extras)
             return_dict["dimensions"] = dims_payload
             return_dict["guardrail_events"] = guardrail_events
             # B4 冻结接口：日缓存命中路径的 done/返回值据此透传实际可用子报告
@@ -665,15 +750,14 @@ class DeepResearchService:
 
         # ── 写入报告日缓存（成功时，同一自然日内复用）────────────────────────
         if write_ok and return_dict.get("markdown") and _cacheable_report(return_dict):
-            cache_key = _date_key(code, dims)
             now = time.time()
             with _cache_lock:
                 _report_cache[cache_key] = (report_id, now, return_dict)
-            logger.info("[DeepResearch] 日缓存已写入 %s → %s", cache_key, report_id)
+            logger.info("[DeepResearch] 日缓存已写入 %s → %s", code, report_id)
 
         return return_dict
 
-    def refresh_report_usage(self, run: "ResearchRun", report_id: str, code: str, dims: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    def refresh_report_usage(self, run: "ResearchRun", report_id: str | None, code: str, dims: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
         """Re-derive usage after in-flight attempts finished (cleanup point).
 
         Late responses arriving between the render and the run cleanup keep
@@ -681,13 +765,15 @@ class DeepResearchService:
         the saved sidecar/DB/cache so the final done, history reads and the
         per-call audit agree. Idempotent on the normal path.
         """
-        if run is None or report_id is None:
+        if run is None:
             return None
         try:
-            from src.llm.attempt import attempts_detail, known_total_tokens, summarize_attempts
+            from src.llm.attempt import known_total_tokens
 
-            usage = summarize_attempts(run.attempts, origin_run_id=run.run_id, origin_report_id=report_id)
-            usage["attempt_records"] = attempts_detail(run.attempts)
+            usage = _report_usage(run, report_id)
+            if not report_id:
+                # A cancelled run may have a late receipt but no publishable artifact.
+                return usage
             total = known_total_tokens(usage)
             report_dir = get_deep_research_dir()
             dims_path = report_dir / f"{report_id}_dims.json"
@@ -705,7 +791,7 @@ class DeepResearchService:
                     except OSError as exc:
                         logger.warning("[DeepResearch] 刷新用量产物失败 %s: %s", report_id, exc)
             get_db().update_deep_research_total_tokens(report_id, total)
-            cache_key = _date_key(code, dims)
+            cache_key = run.report_cache_key or _date_key(code, dims)
             with _cache_lock:
                 cached = _report_cache.get(cache_key)
                 if cached and cached[0] == report_id:
@@ -763,7 +849,7 @@ class DeepResearchService:
         data["markdown"] = normalize_saved_markdown(markdown)
         payload = self.get_dims_payload(report_id)
         if payload is not None:
-            for key in ("engine", "dimensions", "guardrail_events", "run_id", "end_reason", "model_usage"):
+            for key in ("announcements", "engine", "dimensions", "guardrail_events", "run_id", "end_reason", "model_usage"):
                 if key in payload:
                     data[key] = payload[key]
         # B4 冻结接口：实际存在的维度子报告文件（历史动态提供，未知/空不伪造）
@@ -872,7 +958,11 @@ class DeepResearchService:
 
     @staticmethod
     def _remove_dim_artifacts(report_id: str) -> None:
-        """删除维度产物（_dims.json + 全部 _dim_<id>.md）。"""
+        """Invalidate the day-cache entry on both manual deletion and retention cleanup."""
+        with _cache_lock:
+            for key, (cached_id, _, _) in list(_report_cache.items()):
+                if cached_id == report_id:
+                    del _report_cache[key]
         report_dir = get_deep_research_dir()
         targets = [report_dir / f"{report_id}_dims.json"]
         targets.extend(report_dir.glob(f"{report_id}_dim_*.md"))

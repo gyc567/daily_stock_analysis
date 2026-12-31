@@ -25,7 +25,6 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
-from src.llm.generation_params import apply_minimax_reasoning_params
 from src.llm.native_transport import (
     native_completion_text,
     resolve_opted_in_native_plan,
@@ -408,14 +407,18 @@ def _has_configured_hotspot_news_source(config: Config) -> bool:
         "serpapi_keys",
         "searxng_base_urls",
     )
+    if getattr(config, "coding_plan_search_provider", None) == "volc":
+        return config.has_search_capability_enabled()
     coding_key = "zhipu_api_key" if getattr(config, "coding_plan_search_provider", "minimax") == "zhipu" else "minimax_api_keys"
     return any(bool(getattr(config, field, None)) for field in (*fields, coding_key))
 
 
 def _build_hotspot_event_routes_from_search(
-    topic: str, config: Config
+    topic: str, config: Config, *, public_topic: bool = False
 ) -> List[Dict[str, Any]]:
     topic_text = _env_text(topic)
+    if getattr(config, "coding_plan_search_provider", None) == "volc" and not public_topic:
+        return []
     if not topic_text or not _has_configured_hotspot_news_source(config):
         return []
     try:
@@ -427,6 +430,8 @@ def _build_hotspot_event_routes_from_search(
             brave_keys=getattr(config, "brave_api_keys", None),
             serpapi_keys=getattr(config, "serpapi_keys", None),
             minimax_keys=getattr(config, "minimax_api_keys", None),
+            search_config=config,
+            verify_source_dates=getattr(config, "news_verify_source_dates", False),
             coding_plan_search_provider=getattr(config, "coding_plan_search_provider", "minimax"),
             zhipu_api_key=getattr(config, "zhipu_api_key", None),
             searxng_base_urls=getattr(config, "searxng_base_urls", None),
@@ -649,23 +654,19 @@ def _summarize_hotspot_news_event_with_llm(
         "不要输出完整报道、股票价格流水、免责声明或投资建议。\n\n"
         f"题材：{topic}\n新闻：{text}"
     )
-    call_kwargs = apply_minimax_reasoning_params(
-        {
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "你是A股题材事件摘要助手，只输出一句短摘要。",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.2,
-            "max_tokens": 120,
-            "timeout": 8,
-        },
-        [model],
-        config.minimax_reasoning_effort,
-    )
+    call_kwargs = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是A股题材事件摘要助手，只输出一句短摘要。",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 120,
+        "timeout": 8,
+    }
     try:
         if native_plan is not None:
             from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
@@ -677,7 +678,6 @@ def _summarize_hotspot_news_event_with_llm(
                     native_plan,
                     call_kwargs,
                     config=config,
-                    logger=logger,
                 )
             return _clean_hotspot_llm_summary(content)
         return ""
@@ -970,6 +970,7 @@ class AlphaSiftService:
 
     def __init__(self, config: Config):
         self.config = config
+        self._paid_search = getattr(config, "coding_plan_search_provider", None) == "volc"
 
     def status(
         self,
@@ -1031,6 +1032,10 @@ class AlphaSiftService:
         _ensure_alphasift_enabled(self.config)
         raise _alphasift_unavailable_exception("请使用随应用提供的内置选股引擎。")
 
+    def _cacheable_hotspots(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        # Keep the public board list, never persist paid search evidence in shared caches.
+        return {k: v for k, v in payload.items() if k != "details"} if self._paid_search else payload
+
     def hotspots(
         self,
         *,
@@ -1052,6 +1057,9 @@ class AlphaSiftService:
                 provider=provider_name, top=top_count, builtin=builtin
             )
             if cached is not None:
+                if self._paid_search:
+                    cached.pop("details", None)
+                    return cached
                 return (
                     _attach_cached_hotspot_details(
                         cached, provider=provider_name, top=top_count, builtin=builtin
@@ -1102,6 +1110,9 @@ class AlphaSiftService:
                 cached["source_errors"] = errors
                 cached["fallback_used"] = True
                 cached["cache_used"] = True
+                if self._paid_search:
+                    cached.pop("details", None)
+                    return cached
                 return (
                     _attach_cached_hotspot_details(
                         cached, provider=provider_name, top=top_count
@@ -1166,6 +1177,9 @@ class AlphaSiftService:
                 cached["source_errors"] = errors
                 cached["fallback_used"] = True
                 cached["cache_used"] = True
+                if self._paid_search:
+                    cached.pop("details", None)
+                    return cached
                 return (
                     _attach_cached_hotspot_details(
                         cached, provider=provider_name, top=top_count
@@ -1195,7 +1209,7 @@ class AlphaSiftService:
                 payload, provider=provider_name, refresh=False, builtin=builtin
             )
         if selected:
-            _write_alphasift_hotspot_cache(payload)
+            _write_alphasift_hotspot_cache(self._cacheable_hotspots(payload))
         return payload
 
     def _prefetch_hotspot_details(
@@ -1226,6 +1240,7 @@ class AlphaSiftService:
                 continue
             try:
                 details[topic] = self._resolved_hotspot_detail(
+                    **({"public_topic": True} if self._paid_search else {}),
                     topic=topic,
                     provider=provider,
                     refresh=refresh,
@@ -1272,6 +1287,9 @@ class AlphaSiftService:
                 cached["source_errors"] = errors
                 cached["fallback_used"] = True
                 cached["cache_used"] = True
+                if self._paid_search:
+                    cached.pop("details", None)
+                    return cached
                 return (
                     _attach_cached_hotspot_details(
                         cached, provider=provider_label, top=top, builtin=True
@@ -1318,7 +1336,7 @@ class AlphaSiftService:
                 payload, provider=provider_label, refresh=False, builtin=True
             )
         if rows:
-            _write_alphasift_hotspot_cache(payload, builtin=True)
+            _write_alphasift_hotspot_cache(self._cacheable_hotspots(payload), builtin=True)
         return payload
 
     def hotspot_detail(
@@ -1341,6 +1359,7 @@ class AlphaSiftService:
         provider: str,
         refresh: bool,
         builtin: bool,
+        public_topic: bool = False,
     ) -> Dict[str, Any]:
         """详情正文：入口级解析与门已由调用方完成，引擎随调用方判定。"""
         topic_text = _env_text(topic)
@@ -1357,7 +1376,7 @@ class AlphaSiftService:
             provider_arg = DsaEastMoneyHotspotProvider()
         cached = (
             None
-            if refresh
+            if refresh or self._paid_search
             else _load_alphasift_hotspot_detail_cache(
                 provider=provider_name, topic=topic_text, builtin=builtin
             )
@@ -1415,7 +1434,7 @@ class AlphaSiftService:
                 if not normalized:
                     normalized = provider_arg.hotspot_detail(topic_text)
         except Exception as exc:
-            stale_cached = _load_alphasift_hotspot_detail_cache(
+            stale_cached = None if self._paid_search else _load_alphasift_hotspot_detail_cache(
                 provider=provider_name,
                 topic=topic_text,
                 allow_stale=True,
@@ -1444,7 +1463,7 @@ class AlphaSiftService:
             normalized["provider"] = provider_name
         if not _hotspot_route_has_external_event(normalized.get("route")):
             search_routes = _build_hotspot_event_routes_from_search(
-                topic_text, self.config
+                topic_text, self.config, public_topic=public_topic
             )
             if search_routes:
                 route = normalized.get("route")
@@ -1467,9 +1486,10 @@ class AlphaSiftService:
         normalized["enabled"] = True
         normalized["provider"] = provider_name
         cleaned = _remove_non_finite_json_values(normalized)
-        _write_alphasift_hotspot_detail_cache(
-            provider=provider_name, topic=topic_text, payload=cleaned, builtin=builtin
-        )
+        if not self._paid_search:
+            _write_alphasift_hotspot_detail_cache(
+                provider=provider_name, topic=topic_text, payload=cleaned, builtin=builtin
+            )
         return cast(Dict[str, Any], cleaned)
 
     def screen(self, *, strategy: str, market: str, max_results: int) -> Dict[str, Any]:
